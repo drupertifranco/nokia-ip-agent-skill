@@ -1,6 +1,6 @@
 ---
 name: nokia-sr
-description: "Use when you need to configure, troubleshoot, or operate a Nokia SR network device - SR OS (SROS, 7750/7250/7950) or SR Linux (SRL). Covers detection of the NOS, software version, YANG models, config formats (MD-CLI / classic CLI / sr_cli), NETCONF / MD-CLI / gNMI / JSON-RPC operations, BGP / L3 services / interfaces / LAG recipes, ready-to-fill configuration templates, troubleshooting playbooks, and the srpls language server."
+description: "Use when you need to configure, troubleshoot, or operate a Nokia SR network device - SR OS (SROS, 7750/7250/7950) or SR Linux (SRL). Covers detection of the NOS, software version, YANG models, config formats (MD-CLI / classic CLI / sr_cli), NETCONF / MD-CLI / gNMI / JSON-RPC operations, BGP / L3 services / interfaces / LAG recipes, ready-to-fill configuration templates, troubleshooting playbooks, IP Plan parsing (Excel/CSV), MOP-T parsing, automated config generation from MOP-T + IP Plan, HLD/LLD design validation, and the srpls language server."
 ---
 
 # Nokia SR (SR OS & SR Linux) — configuration, operations, troubleshooting
@@ -37,7 +37,10 @@ asks the user when the missing information is truly blocking.
    keyword against the YANG model for the pinned version. For
    troubleshooting, read the `references/troubleshooting.md` first-3-commands
    pattern and only deviate if the symptom is novel.
-7. **Hand back the diff + verification commands.** The user must be able
+7. **If the user provides an IP Plan (Excel/CSV) or MOP-T (doc + scripts):
+   run the pipeline.** First parse, then generate, then validate — see
+   the "Pipeline: IP Plan + MOP-T → config" section below.
+8. **Hand back the diff + verification commands.** The user must be able
    to confirm the change took effect. Show the diff and the
    `show` / `info from state` commands to confirm.
 
@@ -58,11 +61,61 @@ asks the user when the missing information is truly blocking.
 | Any "how do I do X on SR OS / SR Linux" | Use the recipes + corpus | Pick the matching recipe; fall back to `find-topic.sh` |
 | "give me a config for Y" | Use the templates | `config-templates/` matching the feature |
 | "EVPN / VPLS / MPLS / QoS / OAM" | Point to corpus | `references/corpus-index.md` (those recipes are not in MVP scope yet) |
+| "parse IP Plan" / "IP Plan" / "Excel" / "CSV" / "hoja de IP" | Run parser | `scripts/parse-ip-plan.py <file>` → see `references/ip-plan-schema.md` |
+| "parse MOP-T" / "MOP-T" / "Method of Procedure" / "MOP" | Run parser | `scripts/parse-mopt.py <file.md>` → see `references/mopt-format.md` |
+| "generate config from MOP-T" / "generate script" / "dame el script" / "generame la config" | Run pipeline | `scripts/parse-ip-plan.py` → `scripts/generate-config.py` (auto-detect template) → validate |
+| "validate HLD" / "validate LLD" / "validate design" / "validar diseño" / "revisar diseño" | Run validator | `scripts/validate-design.py --ip-plan ... --hld ... --lld ...` → see `references/hld-lld-validation.md` |
+| "validate config" / "sanity check" / "pre-check" / "post-check" | Run validator | `scripts/validate-design.py --ip-plan ... --config ...` |
 
 If the dispatch table doesn't have a row for the user's intent, default
 to: read `references/corpus-index.md` for the right manual, then
 `scripts/find-topic.sh` to locate the chapter, then propose a config from
 the closest recipe / template.
+
+## Pipeline: IP Plan + MOP-T → functional config script
+
+When the user provides an IP Plan (Excel/CSV) or a MOP-T document
+(Word/PDF), run these steps in order:
+
+```mermaid
+flowchart LR
+    IP[IP Plan .xls/.csv] --> parse-ip-plan.py --> vars[JSON variables]
+    MOP[MOP-T .md] --> parse-mopt.py --> reqs[JSON requirements]
+    vars + reqs --> generate-config.py --> config[Config script]
+    config --> validate.py --> report[Validation report]
+```
+
+1. **Parse the IP Plan** — `scripts/parse-ip-plan.py <file> --pretty`
+   Produces structured JSON: subnets, loopbacks, interfaces, BGP peers,
+   VLANs.  See `references/ip-plan-schema.md` for column format.
+
+2. **Parse the MOP-T** — Convert to markdown first if needed
+   (`scripts/pdf-to-markdown.sh`), then
+   `scripts/parse-mopt.py <file.md> --pretty`.
+   Extracts services, verification commands, rollback steps.
+   See `references/mopt-format.md` for expected structure.
+
+3. **Merge and generate config** —
+   `scripts/generate-config.py <vars.json> --mopt <mopt.json> --template auto
+   --rollback --pretty`
+   Auto-detects which template to use (bgp, vprn, lag).  Outputs both SROS
+   MD-CLI and SRL sr_cli.  See `scripts/generate-config.py --list-templates`.
+
+4. **Validate the design** —
+   `scripts/validate-design.py --ip-plan vars.json --mopt mopt.json
+   --config config.json --pretty`
+   Checks subnet overlap, duplicate IPs, BGP peer placement, ASN
+   consistency, missing sections.  Optionally validate HLD→LLD consistency
+   with `--hld HLD.md --lld LLD.md`.
+   See `references/hld-lld-validation.md`.
+
+5. **Add verification + rollback** from the MOP-T's and the generator's
+   output.  Never deliver a config without the commands to confirm it and
+   the steps to undo it.
+
+If the user provides only an IP Plan (no MOP-T), guess the intent from the
+data: if it has BGP peers → use bgp-customer-peering template; if it has
+interfaces with non-Base VRFs → use vprn-customer template.
 
 ## Loaded references
 
@@ -73,6 +126,9 @@ the closest recipe / template.
 - `language-server.md` — srpls / vscode-sr setup.
 - `corpus-index.md` — topic → manual map for the 57 converted PDFs.
 - `troubleshooting.md` — symptom → subsystem → first-3-commands playbook.
+- `ip-plan-schema.md` — expected IP Plan column format (English/Spanish).
+- `mopt-format.md` — expected MOP-T section structure.
+- `hld-lld-validation.md` — design validation rules and score interpretation.
 
 ### Recipes (per feature, MVP)
 - `recipes/bgp.md`
@@ -83,6 +139,12 @@ the closest recipe / template.
 - `config-templates/bgp-customer-peering.md`
 - `config-templates/vprn-customer.md`
 - `config-templates/interface-lag.md`
+
+### Pipeline scripts
+- `scripts/parse-ip-plan.py` — Excel/CSV → structured JSON (auto-detect columns).
+- `scripts/parse-mopt.py` — MOP-T markdown → service requirements JSON.
+- `scripts/generate-config.py` — JSON vars + template → SROS + SRL config + rollback.
+- `scripts/validate-design.py` — IP Plan + MOP-T + Config + HLD/LLD consistency checks.
 
 ### Per-NOS
 - SROS: `sros/{version-detection,config-format,operate}.md`
@@ -112,8 +174,18 @@ the closest recipe / template.
   `model-driven`) before any NETCONF candidate edit; set `nc:operation`
   explicitly. See `references/sros/operate.md`.
 - **Both NOSes have a flat config form** that round-trips as valid input
-  (`info flat` for SROS, `info flat` for SRL too — same word, slightly
-  different output shape).
+   (`info flat` for SROS, `info flat` for SRL too — same word, slightly
+   different output shape).
+- **When the user provides an IP Plan or MOP-T, run the full pipeline.**
+   Don't ask "should I parse this?" — do it.  Parse → generate → validate
+   in one pass.
+- **Validate the design before handing back the config.**  The
+   `validate-design.py` script catches subnet overlaps, duplicate IPs, BGP
+   peers in wrong subnets, and HLD↔LLD consistency issues.  Show the
+   validation score and any errors/warnings alongside the config.
+- **Always generate rollback.**  If the user didn't provide a rollback plan
+   in the MOP-T, use `generate-config.py --rollback` to produce one, but
+   mark it as "review before applying" (the auto-rollback is heuristic).
 
 ## Quick command reference
 
@@ -127,6 +199,20 @@ the closest recipe / template.
 "$SKILL_ROOT/scripts/find-topic.sh" "BGP neighbor" -n 5
 "$SKILL_ROOT/scripts/find-topic.sh" "EVPN" "ELAN" -n 3
 NOKIA_SR_CORPUS_DIR=/path/to/MANUAL_MD "$SKILL_ROOT/scripts/find-topic.sh" "VPRN"
+
+# Pipeline: IP Plan + MOP-T → config
+python3 "$SKILL_ROOT/scripts/parse-ip-plan.py" ip-plan.xlsx --pretty -o vars.json
+python3 "$SKILL_ROOT/scripts/parse-mopt.py" mopt.md --pretty -o reqs.json
+python3 "$SKILL_ROOT/scripts/generate-config.py" vars.json \
+  --mopt reqs.json --template auto --rollback --pretty
+
+# Pipeline: validate design
+python3 "$SKILL_ROOT/scripts/validate-design.py" \
+  --ip-plan vars.json --mopt reqs.json --config config.json \
+  --hld HLD.md --lld LLD.md --pretty
+
+# List available config templates
+python3 "$SKILL_ROOT/scripts/generate-config.py" --list-templates
 ```
 
 `SKILL_ROOT` is the directory that contains this `SKILL.md` — resolve it
