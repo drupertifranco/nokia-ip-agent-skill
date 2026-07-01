@@ -1,0 +1,8 @@
+npx skills add https://github.com/aj-geddes/useful-ai-prompts --skill ansible-automation
+npx skills add https://github.com/personamanagmentlayer/pcl --skill ansible-expert
+npx skills add https://github.com/github/awesome-copilot --skill python-mcp-server-generator
+npx skills add https://github.com/wshobson/agents --skill python-design-patterns
+npx skills add https://github.com/wshobson/agents --skill python-testing-patterns
+npx skills add https://github.com/vercel-labs/skills --skill find-skills
+npx skills add https://github.com/xixu-me/skills --skill openclaw-secure-linux-cloud
+npx skills add https://github.com/juliusbrussee/caveman --skill caveman

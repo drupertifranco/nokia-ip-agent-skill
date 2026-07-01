@@ -1,0 +1,15 @@
+# Nokia docs (raw PDFs + generated markdown)
+nokia-docs/MANUALS/
+nokia-docs/MANUAL_MD/
+
+# Tooling dependencies
+markitdown/
+.venv/
+node_modules/
+
+# Upstream clone (not part of this project)
+nokia-sr-skills/
+
+# OS
+.DS_Store
+Thumbs.db
