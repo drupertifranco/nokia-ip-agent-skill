@@ -1,6 +1,6 @@
 ---
 name: nokia-sr
-description: "Use when you need to configure, troubleshoot, or operate a Nokia SR network device - SR OS (SROS, 7750/7250/7950) or SR Linux (SRL). Covers detection of the NOS, software version, YANG models, config formats (MD-CLI / classic CLI / sr_cli), NETCONF / MD-CLI / gNMI / JSON-RPC operations, BGP / L3 services / interfaces / LAG recipes, ready-to-fill configuration templates, troubleshooting playbooks, IP Plan parsing (Excel/CSV), MOP-T parsing, automated config generation from MOP-T + IP Plan, HLD/LLD design validation, and the srpls language server."
+description: "Use when you need to configure, troubleshoot, or operate a Nokia SR network device - SR OS (SROS, 7750/7250/7950) or SR Linux (SRL). Covers detection of the NOS, software version, YANG models, config formats (MD-CLI / classic CLI / sr_cli), NETCONF / MD-CLI / gNMI / JSON-RPC operations, BGP / L3 services / interfaces / LAG recipes, ready-to-fill configuration templates, troubleshooting playbooks, IP Plan parsing (Excel/CSV), MOP-T parsing, automated config generation from MOP-T + IP Plan, HLD/LLD design validation, YANG-indexed schema validation, NETCONF config push with HITL approval, and auto-generated MOP documentation."
 ---
 
 # Nokia SR (SR OS & SR Linux) — configuration, operations, troubleshooting
@@ -38,11 +38,16 @@ asks the user when the missing information is truly blocking.
    troubleshooting, read the `references/troubleshooting.md` first-3-commands
    pattern and only deviate if the symptom is novel.
 7. **If the user provides an IP Plan (Excel/CSV) or MOP-T (doc + scripts):
-   run the pipeline.** First parse, then generate, then validate — see
-   the "Pipeline: IP Plan + MOP-T → config" section below.
-8. **Hand back the diff + verification commands.** The user must be able
-   to confirm the change took effect. Show the diff and the
-   `show` / `info from state` commands to confirm.
+    run the pipeline.** First parse, then generate, then validate — see
+    the "Pipeline: IP Plan + MOP-T → config" section below.
+8. **If the user asks to push config to a device: validate first, then
+    push with HITL.** Use `config-builder.py` to generate validated XML
+    against the YANG index, then `config-pusher.py --dry-run` to preview
+    the diff, wait for explicit approval, commit, capture post-state,
+    and auto-generate the MOP via `mop-generator.py`.
+9. **Hand back the diff + verification commands.** The user must be able
+    to confirm the change took effect. Show the diff and the
+    `show` / `info from state` commands to confirm.
 
 ## Dispatch table — by intent
 
@@ -66,6 +71,11 @@ asks the user when the missing information is truly blocking.
 | "generate config from MOP-T" / "generate script" / "dame el script" / "generame la config" | Run pipeline | `scripts/parse-ip-plan.py` → `scripts/generate-config.py` (auto-detect template) → validate |
 | "validate HLD" / "validate LLD" / "validate design" / "validar diseño" / "revisar diseño" | Run validator | `scripts/validate-design.py --ip-plan ... --hld ... --lld ...` → see `references/hld-lld-validation.md` |
 | "validate config" / "sanity check" / "pre-check" / "post-check" | Run validator | `scripts/validate-design.py --ip-plan ... --config ...` |
+| "push config" / "push to router" / "deploy config" / "apply change" / "commit config" | Run pusher | `scripts/config-builder.py` → `scripts/config-pusher.py` (NETCONF + HITL) |
+| "generate MOP" / "Method of Procedure" / "document change" / "operations report" | Run MOP gen | `scripts/mop-generator.py <result.json>` |
+| "validate value" / "check YANG" / "YANG range" / "what type is" / "valid value" | Query YANG index | `scripts/yang-reader.py <query>` → returns type, range, constraints |
+| "build config" / "generate XML" / "NETCONF payload" / "create payload" | Run builder | `scripts/config-builder.py --intent <file>` → validated NETCONF XML |
+| "list YANG modules" / "available models" / "YANG index" | List modules | `scripts/yang-indexer.py --list-modules` |
 
 If the dispatch table doesn't have a row for the user's intent, default
 to: read `references/corpus-index.md` for the right manual, then
@@ -145,6 +155,14 @@ interfaces with non-Base VRFs → use vprn-customer template.
 - `scripts/parse-mopt.py` — MOP-T markdown → service requirements JSON.
 - `scripts/generate-config.py` — JSON vars + template → SROS + SRL config + rollback.
 - `scripts/validate-design.py` — IP Plan + MOP-T + Config + HLD/LLD consistency checks.
+- `scripts/fill-mopt.py` — Resolve `*{{var}}*` in MOP-T from IP Plan data.
+
+### NETCONF & YANG pipeline (new)
+- `scripts/yang-indexer.py` — Parse `.yang` files into queryable JSON index (by grouping, path).
+- `scripts/yang-reader.py` — Query the YANG index by path/name → type, range, description.
+- `scripts/config-builder.py` — Intent (JSON) → validated NETCONF XML payload.
+- `scripts/config-pusher.py` — Push XML payload via NETCONF with HITL approval, diff, rollback.
+- `scripts/mop-generator.py` — PushResult JSON → formatted MOP markdown.
 
 ### Per-NOS
 - SROS: `sros/{version-detection,config-format,operate}.md`
@@ -184,8 +202,20 @@ interfaces with non-Base VRFs → use vprn-customer template.
    peers in wrong subnets, and HLD↔LLD consistency issues.  Show the
    validation score and any errors/warnings alongside the config.
 - **Always generate rollback.**  If the user didn't provide a rollback plan
-   in the MOP-T, use `generate-config.py --rollback` to produce one, but
-   mark it as "review before applying" (the auto-rollback is heuristic).
+    in the MOP-T, use `generate-config.py --rollback` to produce one, but
+    mark it as "review before applying" (the auto-rollback is heuristic).
+- **For NETCONF operations: always dry-run first.** No config hits the
+    candidate datastore without the user seeing the diff. Use
+    `config-pusher.py --dry-run` to preview. Only commit when the user
+    says "yes" (HITL). Never skip HITL unless `--no-hitl` is explicitly
+    set for CI/automation.
+- **Validate against YANG before pushing.** Use `config-builder.py` to
+    check types, ranges, and mandatory fields against the indexed YANG
+    schema. Never push a value without confirming it's within the
+    allowed range (e.g., MTU 512..9800 for ethernet ports).
+- **Auto-generate MOP after every push.** The `mop-generator.py` creates
+    an audit-ready document with pre/post state, diff, timeline, and
+    rollback instructions. Store it alongside the change.
 
 ## Quick command reference
 
@@ -213,6 +243,21 @@ python3 "$SKILL_ROOT/scripts/validate-design.py" \
 
 # List available config templates
 python3 "$SKILL_ROOT/scripts/generate-config.py" --list-templates
+
+# NETCONF & YANG pipeline
+python3 "$SKILL_ROOT/scripts/yang-indexer.py" ~/.cache/nokia-sr/yang/sros/<version> \
+  --modules nokia-conf-port,nokia-conf-router -o yang-models/core.json
+python3 "$SKILL_ROOT/scripts/yang-reader.py" "mtu" -i yang-models/core.json
+python3 "$SKILL_ROOT/scripts/yang-reader.py" "mtu" --format text  # human-readable
+python3 "$SKILL_ROOT/scripts/config-builder.py" --intent intent.json
+python3 "$SKILL_ROOT/scripts/config-builder.py" \
+  --path /configure/port/1_1_c1_1/ethernet/mtu --set mtu=9214 --validate
+python3 "$SKILL_ROOT/scripts/config-pusher.py" payload.xml \
+  --device device.json --dry-run
+python3 "$SKILL_ROOT/scripts/config-pusher.py" payload.xml \
+  --devices devices.json --no-hitl --output results/
+python3 "$SKILL_ROOT/scripts/mop-generator.py" result.json \
+  --title "MTU change" --author "John Doe" -o MOP-001.md
 ```
 
 `SKILL_ROOT` is the directory that contains this `SKILL.md` — resolve it

@@ -429,12 +429,21 @@ def read_xlsx(path: Path, sheet_name: str | None) -> list[dict]:
 
     rows: list[dict] = []
     headers: list[str] = []
+    header_found = False
 
     for i, row in enumerate(ws.iter_rows(values_only=True)):
-        if i == 0:
-            headers = [str(c).strip() if c else f"col_{j}" for j, c in enumerate(row)]
+        if not header_found:
+            # Skip blank rows; use first row with any value as header
+            if not any(c is not None and str(c).strip() for c in row):
+                continue
+            # Map non-empty cells to header names, empty to col_N
+            headers = [
+                str(c).strip() if c is not None and str(c).strip() else f"col_{j}"
+                for j, c in enumerate(row)
+            ]
+            header_found = True
             continue
-        if not any(c is not None for c in row):
+        if not any(c is not None and str(c).strip() for c in row):
             continue
         rows.append({
             headers[j]: str(v).strip() if v is not None else ""
@@ -444,6 +453,281 @@ def read_xlsx(path: Path, sheet_name: str | None) -> list[dict]:
 
     wb.close()
     return rows
+
+
+# ---------------------------------------------------------------------------
+# Multi-sheet parser (Verla Colombia format)
+# ---------------------------------------------------------------------------
+
+def _find_header_row(ws) -> tuple[int, list[str]]:
+    """Find first non-empty row in a sheet and return (index, headers)."""
+    for i, row in enumerate(ws.iter_rows(values_only=True)):
+        vals = [str(c).strip() if c else "" for c in row]
+        if any(v for v in vals):
+            return i, vals
+    return 0, []
+
+
+def parse_multi_sheet(path: Path, quiet: bool = False) -> dict:
+    """
+    Parse a multi-sheet workbook with known sheet names:
+      - ENLACES:    link connectivity matrix (device A / port A / device B / port B)
+      - ENRUTAMIENTO:  system IPs, management IPs per device
+      - GESTIÓN:    out-of-band management
+      - BNG-CGNAT:  OLT subscriber info (VLANs, private/public segments)
+    Merges all into the standard JSON format.
+    """
+    try:
+        import openpyxl
+    except ImportError:
+        die("openpyxl is not installed. Run: pip install openpyxl")
+
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    sheet_names = [s.lower() for s in wb.sheetnames]
+
+    result: dict = {
+        "loopbacks": [],
+        "interfaces": [],
+        "bgp_peers": [],
+        "vlans": [],
+        "subnets": [],
+        "_meta": {
+            "source": str(path.resolve()),
+            "mode": "multi-sheet",
+            "sheets": wb.sheetnames,
+        },
+    }
+
+    # --- ENRUTAMIENTO: loopbacks / system IPs ---
+    if "enrutamiento" in sheet_names:
+        ws = wb[wb.sheetnames[sheet_names.index("enrutamiento")]]
+        _, headers = _find_header_row(ws)
+        for i, row in enumerate(ws.iter_rows(values_only=True)):
+            vals = [str(c).strip() if c else "" for c in row]
+            if not any(v for v in vals):
+                continue
+            # Header row has: NOMBRE, IP DE SISTEMA, IP DE GESTION GRT, IP DE GESTION VPRN
+            if "nombre" in vals[2].lower() and "sistema" in vals[3].lower():
+                continue
+            device = vals[2] if len(vals) > 2 else ""
+            sys_ip = vals[3] if len(vals) > 3 else ""
+            mgmt_grt = vals[4] if len(vals) > 4 else ""
+            mgmt_vprn = vals[5] if len(vals) > 5 else ""
+
+            # Filter out placeholder/parameter rows
+            if not device or device.upper() in (
+                "ROUTER A", "ROUTER B", "PARAMETRO", "VALOR", "N/A",
+                "ROUTER 7750 SR-1", "ROUTER 7250 IXR-E2",
+            ):
+                continue
+            if device and not re.match(r'^[\w-]+$', device):
+                continue
+            # Only accept valid IPs
+            def _valid_ip(val: str) -> bool:
+                return bool(re.match(
+                    r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}', val
+                ))
+
+            # Skip row if it looks like a new section heading
+            if any(kw in device.upper() for kw in ("ENLACES", "PEERING", "PARAMETRO", "EQUIPOS")):
+                continue
+
+            has_valid = any(_valid_ip(v) for v in (sys_ip, mgmt_grt, mgmt_vprn))
+            if not has_valid:
+                continue
+
+            if device and sys_ip and _valid_ip(sys_ip):
+                if "/" not in sys_ip:
+                    sys_ip = sys_ip + "/32"
+                result["loopbacks"].append({
+                    "device": device,
+                    "interface": "system",
+                    "address": sys_ip,
+                    "vrf": "Base",
+                })
+            if device and mgmt_grt and _valid_ip(mgmt_grt) and _valid_ip(sys_ip):
+                if "/" not in mgmt_grt:
+                    mgmt_grt = mgmt_grt + "/32"
+                result["interfaces"].append({
+                    "device": device,
+                    "interface": "mgmt-grt",
+                    "ip": mgmt_grt,
+                    "vlan": None,
+                    "description": f"Management GRT {device}",
+                    "vrf": "Base",
+                    "peer_ip": "",
+                })
+            if device and mgmt_vprn and _valid_ip(mgmt_vprn) and _valid_ip(sys_ip):
+                if "/" not in mgmt_vprn:
+                    mgmt_vprn = mgmt_vprn + "/32"
+                result["interfaces"].append({
+                    "device": device,
+                    "interface": "mgmt-vprn",
+                    "ip": mgmt_vprn,
+                    "vlan": None,
+                    "description": f"Management VPRN {device}",
+                    "vrf": "Base",
+                    "peer_ip": "",
+                })
+
+    # --- GESTIÓN: OOB IPs ---
+    if "gestión" in sheet_names or "gestion" in sheet_names:
+        idx = sheet_names.index("gestión") if "gestión" in sheet_names else sheet_names.index("gestion")
+        ws = wb[wb.sheetnames[idx]]
+        _, headers = _find_header_row(ws)
+        for i, row in enumerate(ws.iter_rows(values_only=True)):
+            vals = [str(c).strip() if c else "" for c in row]
+            if not any(v for v in vals):
+                continue
+            if "funcion" in vals[2].lower() or "función" in vals[2].lower():
+                continue
+            if len(vals) < 5:
+                continue
+            device = vals[3] if len(vals) > 3 and vals[3] else ""
+            oob_ip = vals[6] if len(vals) > 6 and vals[6] else ""
+            subnet = vals[7] if len(vals) > 7 and vals[7] else ""
+            vlan = vals[8] if len(vals) > 8 and vals[8] else ""
+
+            if device and oob_ip and oob_ip not in ("N/A", ""):
+                result["interfaces"].append({
+                    "device": device,
+                    "interface": "oob",
+                    "ip": oob_ip,
+                    "vlan": int(vlan) if vlan.isdigit() else None,
+                    "description": f"OOB Management {device}",
+                    "vrf": "Base",
+                    "peer_ip": "",
+                })
+            if subnet and subnet not in ("N/A", ""):
+                result["subnets"].append({
+                    "name": f"OOB-MGMT",
+                    "network": subnet,
+                    "prefix": None,
+                    "vlan": int(vlan) if vlan.isdigit() else None,
+                    "site": "",
+                })
+
+    # --- ENLACES: connectivity matrix ---
+    if "enlaces" in sheet_names:
+        ws = wb[wb.sheetnames[sheet_names.index("enlaces")]]
+        _, headers = _find_header_row(ws)
+        for i, row in enumerate(ws.iter_rows(values_only=True)):
+            vals = [str(c).strip() if c else "" for c in row]
+            if not any(v for v in vals):
+                continue
+            if "equipo a" in vals[2].lower():
+                continue
+            if len(vals) < 8:
+                continue
+            dev_a = vals[2]
+            speed = vals[3]
+            port_a = vals[4]
+            desc_a = vals[5]
+            dev_b = vals[6]
+            port_b = vals[7]
+            desc_b = vals[8] if len(vals) > 8 else ""
+
+            skip_devs = {"N/A", "ROUTER A", "ROUTER B", "ESA-1", "CIRION", "FIREWALL", "PIT-COLOMBIA", "TBD"}
+            if dev_a in skip_devs or dev_b in skip_devs:
+                continue
+            if not re.match(r'^[\w-]+$', dev_a) or not re.match(r'^[\w-]+$', dev_b):
+                if dev_a not in ("ESA-1",) and dev_b not in ("ESA-1",):
+                    continue
+            # Skip placeholder/physical-mgmt ports
+            if port_a.upper() in ("MGMT", "N/A") or port_b.upper() in ("MGMT", "N/A"):
+                continue
+
+            if dev_a and port_a:
+                result["interfaces"].append({
+                    "device": dev_a,
+                    "interface": port_a,
+                    "ip": "",
+                    "vlan": None,
+                    "description": desc_a or f"to_{dev_b}",
+                    "vrf": "Base",
+                    "peer_ip": "",
+                })
+            if dev_b and port_b:
+                result["interfaces"].append({
+                    "device": dev_b,
+                    "interface": port_b,
+                    "ip": "",
+                    "vlan": None,
+                    "description": desc_b or f"to_{dev_a}",
+                    "vrf": "Base",
+                    "peer_ip": "",
+                })
+
+    # --- BNG-CGNAT: subscriber VLANs and subnets ---
+    if "bng-cgnat" in sheet_names:
+        ws = wb[wb.sheetnames[sheet_names.index("bng-cgnat")]]
+        _, headers = _find_header_row(ws)
+        seen_vlans: set[int] = set()
+        for i, row in enumerate(ws.iter_rows(values_only=True)):
+            vals = [str(c).strip() if c else "" for c in row]
+            if not any(v for v in vals):
+                continue
+            if "nombre de olt" in vals[2].lower():
+                continue
+            if len(vals) < 9:
+                continue
+            olt = vals[2]
+            site = vals[3]
+            vlan_str = vals[4]
+            subscriber_type = vals[5]
+            quantity = vals[6]
+            private_seg = vals[7]
+            public_seg = vals[8]
+            comment = vals[9] if len(vals) > 9 else ""
+            ipv6_pool = vals[10] if len(vals) > 10 else ""
+            ipv6_prefix = vals[11] if len(vals) > 11 else ""
+
+            # VLAN
+            if vlan_str.isdigit():
+                vlan_id = int(vlan_str)
+                if vlan_id not in seen_vlans:
+                    seen_vlans.add(vlan_id)
+                    result["vlans"].append({
+                        "vlan_id": vlan_id,
+                        "name": f"BNG-{olt}-{subscriber_type}",
+                        "subnet": private_seg or "",
+                        "site": site,
+                    })
+
+            # Private segment as subnet
+            if private_seg and private_seg not in ("N/A", ""):
+                net_name = f"PRIV-{olt}-{subscriber_type}" if subscriber_type else f"PRIV-{olt}"
+                parts = private_seg.split("/")
+                result["subnets"].append({
+                    "name": net_name,
+                    "network": parts[0] if parts else private_seg,
+                    "prefix": int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None,
+                    "vlan": int(vlan_str) if vlan_str.isdigit() else None,
+                    "site": site,
+                })
+
+            # Public segment as subnet
+            if public_seg and public_seg not in ("N/A", ""):
+                net_name = f"PUB-{olt}-{subscriber_type}" if subscriber_type else f"PUB-{olt}"
+                parts = public_seg.split("/")
+                result["subnets"].append({
+                    "name": net_name,
+                    "network": parts[0] if parts else public_seg,
+                    "prefix": int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None,
+                    "vlan": int(vlan_str) if vlan_str.isdigit() else None,
+                    "site": site,
+                })
+
+    wb.close()
+
+    # Update meta counts
+    result["_meta"]["loopbacks"] = len(result["loopbacks"])
+    result["_meta"]["interfaces"] = len(result["interfaces"])
+    result["_meta"]["bgp_peers"] = len(result["bgp_peers"])
+    result["_meta"]["vlans"] = len(result["vlans"])
+    result["_meta"]["subnets"] = len(result["subnets"])
+
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -459,6 +743,8 @@ def main() -> None:
         epilog=__doc__,
     )
     ap.add_argument("file", metavar="FILE", help="IP Plan file (.csv or .xlsx)")
+    ap.add_argument("--multi-sheet", action="store_true",
+                    help="Parse multi-sheet workbook (ENLACES, ENRUTAMIENTO, GESTIÓN, BNG-CGNAT)")
     ap.add_argument("--format", choices=("csv", "xlsx"), default=None)
     ap.add_argument("--sheet", default=None, help="Sheet name (xlsx only)")
     ap.add_argument("--output", "-o", default=None, help="Output JSON file")
@@ -483,6 +769,23 @@ def main() -> None:
     fmt = args.format or path.suffix.lower().lstrip(".")
     if fmt not in ("csv", "xlsx"):
         die(f"Unsupported format: .{fmt} (use .csv or .xlsx)")
+
+    # Multi-sheet mode
+    if args.multi_sheet:
+        if fmt != "xlsx":
+            die("--multi-sheet requires .xlsx format")
+        result = parse_multi_sheet(path, quiet=args.quiet)
+        # Emit
+        json_str = json.dumps(
+            result,
+            indent=2 if args.pretty else None,
+            default=str,
+        )
+        if args.output:
+            Path(args.output).write_text(json_str)
+        else:
+            print(json_str)
+        return
 
     # Read raw rows
     if fmt == "csv":

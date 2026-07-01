@@ -13,3 +13,5 @@ nokia-sr-skills/
 # OS
 .DS_Store
 Thumbs.db
+yang-models/sros-26.3-core.json
+__pycache__/
